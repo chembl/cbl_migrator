@@ -87,9 +87,9 @@ inchis = [
 
 class TestMigration:
     @pytest.fixture(autouse=True)
-    def setup(self):
-        self.origin = "sqlite:///origin.db"
-        self.dest = "sqlite:///dest.db"
+    def setup(self, tmp_path):
+        self.origin = f"sqlite:///{tmp_path / 'origin.db'}"
+        self.dest = f"sqlite:///{tmp_path / 'dest.db'}"
         yield
         # remove files after tests run
         os.remove("origin.db")
