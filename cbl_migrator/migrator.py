@@ -178,6 +178,8 @@ class DbMigrator:
                 break
         col.type = col.type.adapt(cls)
         col.server_default = None
+        # SQLAlchemy also stores the ID generator here. The dump supplies each ID.
+        col.identity = None
 
         if o_eng in COLTYPE_CONV and d_eng in COLTYPE_CONV[o_eng]:
             col = COLTYPE_CONV[o_eng][d_eng](col)
