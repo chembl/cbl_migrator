@@ -3,7 +3,6 @@ from .schema import Base, Compound, CompoundStructure, CompoundProperties
 from .. import DbMigrator
 import pytest
 import random
-import os
 
 
 molblock = """
@@ -87,13 +86,9 @@ inchis = [
 
 class TestMigration:
     @pytest.fixture(autouse=True)
-    def setup(self):
-        self.origin = "sqlite:///origin.db"
-        self.dest = "sqlite:///dest.db"
-        yield
-        # remove files after tests run
-        os.remove("origin.db")
-        os.remove("dest.db")
+    def setup(self, tmp_path):
+        self.origin = f"sqlite:///{tmp_path / 'origin.db'}"
+        self.dest = f"sqlite:///{tmp_path / 'dest.db'}"
 
     def __gen_test_data(self):
         engine = create_engine(self.origin)
