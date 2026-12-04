@@ -1,5 +1,5 @@
 from sqlalchemy.util._collections import immutabledict
-from sqlalchemy.sql.base import ColumnCollection
+from sqlalchemy.sql.base import DedupeColumnCollection
 from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.schema import AddConstraint
 from sqlalchemy.sql import select
@@ -255,7 +255,7 @@ class DbMigrator:
             table.constraints = set(keep_constraints)
             table.indexes = set()
 
-            new_metadata_cols = ColumnCollection()
+            new_metadata_cols = DedupeColumnCollection()
             excluded_fields = self.exclude_fields.get(table_name.lower(), [])
             for col in table._columns:
                 if col.name.lower() not in excluded_fields:
