@@ -31,6 +31,7 @@ class DisabledUniqueConstraintTests(TestCase):
         self.migrator.d_eng_conn = "target"
         self.migrator.exclude_tables = []
         self.migrator.exclude_fields = {}
+        self.migrator.schema_policy = None
         self.migrator._DbMigrator__disabled_unique_constraints = Mock(
             return_value={("assay_parameters", "uk_assay_param")}
         )
@@ -65,3 +66,35 @@ class DisabledUniqueConstraintTests(TestCase):
             [call.args[0].element.name for call in execute.call_args_list],
             ["uk_label"],
         )
+
+    def test_schema_policy_handles_constraints_and_surfaces_errors(self):
+        policy = self.migrator.schema_policy = Mock()
+        dest = MagicMock()
+
+        def copy_constraints():
+            with patch.object(migration, "create_engine", side_effect=[self.origin, dest]):
+                with patch.object(migration, "inspect", return_value=self.inspector):
+                    self.migrator._DbMigrator__copy_constraints()
+
+        copy_constraints()
+        self.assertEqual(policy.apply_constraint.call_args.args[1].name, "uk_label")
+        dest.begin.return_value.__enter__.return_value.execute.assert_not_called()
+
+        policy.apply_constraint.side_effect = ValueError("DDL failed")
+        with self.assertRaisesRegex(RuntimeError, r"Failed schema object: assay_parameters\.uk_label"):
+            copy_constraints()
+
+    def test_schema_policy_handles_indexes(self):
+        from sqlalchemy import Index
+
+        table = Table("assay_parameters", MetaData(), autoload_with=self.origin)
+        Index("ix_assay_type", table.c.type).create(self.origin)
+        self.inspector.get_pk_constraint.return_value = {"name": None}
+        policy = self.migrator.schema_policy = Mock()
+        dest = MagicMock()
+        with patch.object(migration, "create_engine", side_effect=[self.origin, dest]):
+            with patch.object(migration, "inspect", return_value=self.inspector):
+                self.migrator._DbMigrator__copy_indexes()
+
+        policy.apply_index.assert_called_once()
+        self.assertEqual(policy.apply_index.call_args.args[1].name, "ix_assay_type")

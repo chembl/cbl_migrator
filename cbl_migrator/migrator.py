@@ -145,6 +145,7 @@ class DbMigrator:
         n_workers=4,
         *,
         mysql_decimal_overrides=None,
+        schema_policy=None,
     ):
         if exclude_tables is None:
             exclude_tables = []
@@ -153,6 +154,7 @@ class DbMigrator:
         self.o_eng_conn = o_conn_string
         self.d_eng_conn = d_conn_string
         self.n_cores = n_workers
+        self.schema_policy = schema_policy
         self.mysql_decimal_overrides = dict(mysql_decimal_overrides or {})
         self.exclude_fields = {}
         for item in exclude_fields:
@@ -487,11 +489,15 @@ class DbMigrator:
             for cons in constraints_to_keep:
                 try:
                     with d_eng.begin() as conn:
-                        if not reuse_foreign_key(conn, cons):
+                        if self.schema_policy is not None:
+                            self.schema_policy.apply_constraint(conn, cons)
+                        elif not reuse_foreign_key(conn, cons):
                             conn.execute(AddConstraint(cons))
                 except ForeignKeyMismatch:
                     raise
                 except Exception as e:
+                    if self.schema_policy is not None:
+                        raise RuntimeError(f"Failed schema object: {table_name}.{cons.name}") from e
                     logger.warning(e)
 
     def __copy_indexes(self):
@@ -527,8 +533,13 @@ class DbMigrator:
             ]
             for index in indexes_to_keep:
                 try:
-                    index.create(d_eng)
+                    if self.schema_policy is not None:
+                        self.schema_policy.apply_index(d_eng, index)
+                    else:
+                        index.create(d_eng)
                 except Exception as e:
+                    if self.schema_policy is not None:
+                        raise RuntimeError(f"Failed schema object: {table_name}.{index.name}") from e
                     logger.warning(e)
 
     def migrate(
