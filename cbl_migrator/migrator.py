@@ -142,6 +142,8 @@ class DbMigrator:
         exclude_tables=None,
         exclude_fields=None,
         n_workers=4,
+        *,
+        mysql_decimal_overrides=None,
     ):
         if exclude_tables is None:
             exclude_tables = []
@@ -150,6 +152,7 @@ class DbMigrator:
         self.o_eng_conn = o_conn_string
         self.d_eng_conn = d_conn_string
         self.n_cores = n_workers
+        self.mysql_decimal_overrides = dict(mysql_decimal_overrides or {})
         self.exclude_fields = {}
         for item in exclude_fields:
             table, field = item.lower().split(".")
@@ -189,6 +192,15 @@ class DbMigrator:
             col = COLTYPE_CONV[o_eng][d_eng](col)
         else:
             raise Exception(f"Migration from {o_eng} to {d_eng} not available")
+        if (o_eng, d_eng) == ("oracle", "mysql") and self.mysql_decimal_overrides:
+            key = (col.table.name, col.name)
+            if key in self.mysql_decimal_overrides:
+                precision, scale = self.mysql_decimal_overrides[key]
+                if not isinstance(col.type, Numeric) or isinstance(col.type, Float):
+                    raise ValueError(f"MySQL decimal override requires a decimal column: {key}")
+                if not (1 <= precision <= 65 and 0 <= scale <= min(precision, 30)):
+                    raise ValueError(f"Invalid MySQL decimal precision or scale for {key}")
+                col.type = Numeric(precision, scale)
         return col
 
     @staticmethod
@@ -360,6 +372,13 @@ class DbMigrator:
                  if id(child) in retained and id(parent) in retained],
                 d_eng.dialect,
             )
+        if (o_eng.name, d_eng.name) == ("oracle", "mysql") and self.mysql_decimal_overrides:
+            columns = {(table.name, col.name): col.type
+                       for table in metadata.tables.values() for col in table.columns}
+            for key, spec in self.mysql_decimal_overrides.items():
+                actual = columns.get(key)
+                if not isinstance(actual, Numeric) or (actual.precision, actual.scale) != tuple(spec):
+                    raise ValueError(f"MySQL decimal override was not applied: {key}")
         metadata.create_all(d_eng)
 
     def validate_migration(self):
