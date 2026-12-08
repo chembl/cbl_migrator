@@ -12,6 +12,7 @@ from sqlalchemy import (
     func,
     create_engine,
     inspect,
+    text,
 )
 import concurrent.futures as cf
 import os
@@ -187,6 +188,21 @@ class DbMigrator:
             raise Exception(f"Migration from {o_eng} to {d_eng} not available")
         return col
 
+    @staticmethod
+    def __disabled_unique_constraints(engine):
+        if engine.name != "oracle":
+            return set()
+        with engine.connect() as conn:
+            rows = conn.execute(text("""
+                SELECT table_name, constraint_name
+                FROM all_constraints
+                WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
+                  AND constraint_type = 'U'
+                  AND status = 'DISABLED'
+            """)).all()
+        normalize = engine.dialect.normalize_name
+        return {(normalize(table), normalize(name)) for table, name in rows}
+
     def __copy_schema(self):
         """
         Copies schema from origin to destination, preserving PKs,
@@ -197,6 +213,7 @@ class DbMigrator:
         metadata = MetaData()
         metadata.reflect(o_eng)
         insp = inspect(o_eng)
+        disabled_unique = self.__disabled_unique_constraints(o_eng)
 
         new_metadata_tables = {}
         # Filter tables, excluding those in self.exclude_tables
@@ -220,6 +237,10 @@ class DbMigrator:
                 # Unique constraints
                 uks = insp.get_unique_constraints(table_name)
                 for uk in uks:
+                    name = uk["name"]
+                    if (table.name, name) in disabled_unique:
+                        logger.info(f"Skipping disabled unique constraint: {table.name}.{name}")
+                        continue
                     if not any(
                         col.lower() in excluded_fields for col in uk["column_names"]
                     ):
@@ -320,6 +341,7 @@ class DbMigrator:
         metadata = MetaData()
         metadata.reflect(o_eng)
         insp = inspect(o_eng)
+        disabled_unique = self.__disabled_unique_constraints(o_eng)
 
         # Filter tables, excluding those in self.exclude_tables
         tables = [
@@ -335,6 +357,10 @@ class DbMigrator:
             # Unique constraints - skip if any column is excluded
             uks = insp.get_unique_constraints(table_name)
             for uk in uks:
+                name = uk["name"]
+                if (table.name, name) in disabled_unique:
+                    logger.info(f"Skipping disabled unique constraint: {table.name}.{name}")
+                    continue
                 if not any(
                     col.lower() in excluded_fields for col in uk["column_names"]
                 ):
