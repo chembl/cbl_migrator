@@ -12,10 +12,15 @@ from sqlalchemy import (
     func,
     create_engine,
     inspect,
+    text,
+    Float,
+    Integer,
+    Numeric,
 )
 import concurrent.futures as cf
 import os
 from .conv import COLTYPE_CONV
+from .foreign_keys import ForeignKeyMismatch, reuse_foreign_key
 from .logs import logger
 
 
@@ -138,6 +143,9 @@ class DbMigrator:
         exclude_tables=None,
         exclude_fields=None,
         n_workers=4,
+        *,
+        mysql_decimal_overrides=None,
+        schema_policy=None,
     ):
         if exclude_tables is None:
             exclude_tables = []
@@ -146,6 +154,8 @@ class DbMigrator:
         self.o_eng_conn = o_conn_string
         self.d_eng_conn = d_conn_string
         self.n_cores = n_workers
+        self.schema_policy = schema_policy
+        self.mysql_decimal_overrides = dict(mysql_decimal_overrides or {})
         self.exclude_fields = {}
         for item in exclude_fields:
             table, field = item.lower().split(".")
@@ -185,7 +195,90 @@ class DbMigrator:
             col = COLTYPE_CONV[o_eng][d_eng](col)
         else:
             raise Exception(f"Migration from {o_eng} to {d_eng} not available")
+        if (o_eng, d_eng) == ("oracle", "mysql") and self.mysql_decimal_overrides:
+            key = (col.table.name, col.name)
+            if key in self.mysql_decimal_overrides:
+                precision, scale = self.mysql_decimal_overrides[key]
+                if not isinstance(col.type, Numeric) or isinstance(col.type, Float):
+                    raise ValueError(f"MySQL decimal override requires a decimal column: {key}")
+                if not (1 <= precision <= 65 and 0 <= scale <= min(precision, 30)):
+                    raise ValueError(f"Invalid MySQL decimal precision or scale for {key}")
+                col.type = Numeric(precision, scale)
         return col
+
+    @staticmethod
+    def __disabled_unique_constraints(engine):
+        if engine.name != "oracle":
+            return set()
+        with engine.connect() as conn:
+            rows = conn.execute(text("""
+                SELECT table_name, constraint_name
+                FROM all_constraints
+                WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
+                  AND constraint_type = 'U'
+                  AND status = 'DISABLED'
+            """)).all()
+        normalize = engine.dialect.normalize_name
+        return {(normalize(table), normalize(name)) for table, name in rows}
+
+    @staticmethod
+    def __validated_oracle_fk_pairs(engine, tables):
+        with engine.connect() as conn:
+            rows = conn.execute(text("""
+                SELECT table_name, constraint_name
+                FROM all_constraints
+                WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
+                  AND constraint_type = 'R' AND status = 'ENABLED'
+                  AND validated = 'VALIDATED'
+            """)).all()
+        normalize = engine.dialect.normalize_name
+        validated = {(normalize(table), normalize(name)) for table, name in rows}
+
+        pairs = []
+        for _, table in tables:
+            for fk in table.foreign_key_constraints:
+                if (table.name, fk.name) not in validated:
+                    continue
+                # A partly NULL composite key does not have to match a parent.
+                if len(fk.elements) > 1 and any(e.parent.nullable for e in fk.elements):
+                    continue
+                pairs.extend((element.parent, element.column) for element in fk.elements)
+        return pairs
+
+    @staticmethod
+    def __align_numeric_foreign_keys(pairs, dialect):
+        references = {}
+        types = {}
+        for child, parent in pairs:
+            if child is parent or not all(
+                isinstance(col.type, (Integer, Numeric)) and not isinstance(col.type, Float)
+                for col in (child, parent)
+            ):
+                continue
+            references.setdefault(child, set()).add(parent)
+            types.update({child: child.type, parent: parent.type})
+
+        # Resolve chains before applying any changes to the schema.
+        for _ in range(len(references) + 1):
+            updated = types.copy()
+            conflicts = []
+            for child, parents in references.items():
+                choices = {types[p].compile(dialect=dialect): types[p] for p in parents}
+                if len(choices) == 1:
+                    updated[child] = next(iter(choices.values()))
+                else:
+                    conflicts.append(f"{child.table.name}.{child.name}")
+
+            if all(updated[c].compile(dialect=dialect) == types[c].compile(dialect=dialect)
+                   for c in references):
+                if conflicts:
+                    raise RuntimeError("Conflicting foreign-key types: " + ", ".join(conflicts))
+                for child in references:
+                    if child.type.compile(dialect=dialect) != types[child].compile(dialect=dialect):
+                        child.type = types[child].copy()
+                return
+            types = updated
+        raise RuntimeError("Could not resolve cyclic numeric foreign-key types")
 
     def __copy_schema(self):
         """
@@ -197,6 +290,7 @@ class DbMigrator:
         metadata = MetaData()
         metadata.reflect(o_eng)
         insp = inspect(o_eng)
+        disabled_unique = self.__disabled_unique_constraints(o_eng)
 
         new_metadata_tables = {}
         # Filter tables, excluding those in self.exclude_tables
@@ -205,6 +299,10 @@ class DbMigrator:
             for name, table in metadata.tables.items()
             if name.lower() not in self.exclude_tables
         ]
+
+        fk_pairs = []
+        if o_eng.name == "oracle" and d_eng.name in ("mysql", "postgresql"):
+            fk_pairs = self.__validated_oracle_fk_pairs(o_eng, tables)
 
         for table_name, table in tables:
             # Keep only PK constraints unless it's SQLite
@@ -220,6 +318,10 @@ class DbMigrator:
                 # Unique constraints
                 uks = insp.get_unique_constraints(table_name)
                 for uk in uks:
+                    name = uk["name"]
+                    if (table.name, name) in disabled_unique:
+                        logger.info(f"Skipping disabled unique constraint: {table.name}.{name}")
+                        continue
                     if not any(
                         col.lower() in excluded_fields for col in uk["column_names"]
                     ):
@@ -266,6 +368,20 @@ class DbMigrator:
             new_metadata_tables[table_name] = table
 
         metadata.tables = immutabledict(new_metadata_tables)
+        if fk_pairs:
+            retained = {id(col) for table in new_metadata_tables.values() for col in table.columns}
+            self.__align_numeric_foreign_keys(
+                [(child, parent) for child, parent in fk_pairs
+                 if id(child) in retained and id(parent) in retained],
+                d_eng.dialect,
+            )
+        if (o_eng.name, d_eng.name) == ("oracle", "mysql") and self.mysql_decimal_overrides:
+            columns = {(table.name, col.name): col.type
+                       for table in metadata.tables.values() for col in table.columns}
+            for key, spec in self.mysql_decimal_overrides.items():
+                actual = columns.get(key)
+                if not isinstance(actual, Numeric) or (actual.precision, actual.scale) != tuple(spec):
+                    raise ValueError(f"MySQL decimal override was not applied: {key}")
         metadata.create_all(d_eng)
 
     def validate_migration(self):
@@ -320,6 +436,7 @@ class DbMigrator:
         metadata = MetaData()
         metadata.reflect(o_eng)
         insp = inspect(o_eng)
+        disabled_unique = self.__disabled_unique_constraints(o_eng)
 
         # Filter tables, excluding those in self.exclude_tables
         tables = [
@@ -335,6 +452,10 @@ class DbMigrator:
             # Unique constraints - skip if any column is excluded
             uks = insp.get_unique_constraints(table_name)
             for uk in uks:
+                name = uk["name"]
+                if (table.name, name) in disabled_unique:
+                    logger.info(f"Skipping disabled unique constraint: {table.name}.{name}")
+                    continue
                 if not any(
                     col.lower() in excluded_fields for col in uk["column_names"]
                 ):
@@ -368,8 +489,15 @@ class DbMigrator:
             for cons in constraints_to_keep:
                 try:
                     with d_eng.begin() as conn:
-                        conn.execute(AddConstraint(cons))
+                        if self.schema_policy is not None:
+                            self.schema_policy.apply_constraint(conn, cons)
+                        elif not reuse_foreign_key(conn, cons):
+                            conn.execute(AddConstraint(cons))
+                except ForeignKeyMismatch:
+                    raise
                 except Exception as e:
+                    if self.schema_policy is not None:
+                        raise RuntimeError(f"Failed schema object: {table_name}.{cons.name}") from e
                     logger.warning(e)
 
     def __copy_indexes(self):
@@ -405,8 +533,13 @@ class DbMigrator:
             ]
             for index in indexes_to_keep:
                 try:
-                    index.create(d_eng)
+                    if self.schema_policy is not None:
+                        self.schema_policy.apply_index(d_eng, index)
+                    else:
+                        index.create(d_eng)
                 except Exception as e:
+                    if self.schema_policy is not None:
+                        raise RuntimeError(f"Failed schema object: {table_name}.{index.name}") from e
                     logger.warning(e)
 
     def migrate(
