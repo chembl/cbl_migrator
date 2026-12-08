@@ -13,6 +13,9 @@ from sqlalchemy import (
     create_engine,
     inspect,
     text,
+    Float,
+    Integer,
+    Numeric,
 )
 import concurrent.futures as cf
 import os
@@ -203,6 +206,65 @@ class DbMigrator:
         normalize = engine.dialect.normalize_name
         return {(normalize(table), normalize(name)) for table, name in rows}
 
+    @staticmethod
+    def __validated_oracle_fk_pairs(engine, tables):
+        with engine.connect() as conn:
+            rows = conn.execute(text("""
+                SELECT table_name, constraint_name
+                FROM all_constraints
+                WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
+                  AND constraint_type = 'R' AND status = 'ENABLED'
+                  AND validated = 'VALIDATED'
+            """)).all()
+        normalize = engine.dialect.normalize_name
+        validated = {(normalize(table), normalize(name)) for table, name in rows}
+
+        pairs = []
+        for _, table in tables:
+            for fk in table.foreign_key_constraints:
+                if (table.name, fk.name) not in validated:
+                    continue
+                # A partly NULL composite key does not have to match a parent.
+                if len(fk.elements) > 1 and any(e.parent.nullable for e in fk.elements):
+                    continue
+                pairs.extend((element.parent, element.column) for element in fk.elements)
+        return pairs
+
+    @staticmethod
+    def __align_numeric_foreign_keys(pairs, dialect):
+        references = {}
+        types = {}
+        for child, parent in pairs:
+            if child is parent or not all(
+                isinstance(col.type, (Integer, Numeric)) and not isinstance(col.type, Float)
+                for col in (child, parent)
+            ):
+                continue
+            references.setdefault(child, set()).add(parent)
+            types.update({child: child.type, parent: parent.type})
+
+        # Resolve chains before applying any changes to the schema.
+        for _ in range(len(references) + 1):
+            updated = types.copy()
+            conflicts = []
+            for child, parents in references.items():
+                choices = {types[p].compile(dialect=dialect): types[p] for p in parents}
+                if len(choices) == 1:
+                    updated[child] = next(iter(choices.values()))
+                else:
+                    conflicts.append(f"{child.table.name}.{child.name}")
+
+            if all(updated[c].compile(dialect=dialect) == types[c].compile(dialect=dialect)
+                   for c in references):
+                if conflicts:
+                    raise RuntimeError("Conflicting foreign-key types: " + ", ".join(conflicts))
+                for child in references:
+                    if child.type.compile(dialect=dialect) != types[child].compile(dialect=dialect):
+                        child.type = types[child].copy()
+                return
+            types = updated
+        raise RuntimeError("Could not resolve cyclic numeric foreign-key types")
+
     def __copy_schema(self):
         """
         Copies schema from origin to destination, preserving PKs,
@@ -222,6 +284,10 @@ class DbMigrator:
             for name, table in metadata.tables.items()
             if name.lower() not in self.exclude_tables
         ]
+
+        fk_pairs = []
+        if o_eng.name == "oracle" and d_eng.name in ("mysql", "postgresql"):
+            fk_pairs = self.__validated_oracle_fk_pairs(o_eng, tables)
 
         for table_name, table in tables:
             # Keep only PK constraints unless it's SQLite
@@ -287,6 +353,13 @@ class DbMigrator:
             new_metadata_tables[table_name] = table
 
         metadata.tables = immutabledict(new_metadata_tables)
+        if fk_pairs:
+            retained = {id(col) for table in new_metadata_tables.values() for col in table.columns}
+            self.__align_numeric_foreign_keys(
+                [(child, parent) for child, parent in fk_pairs
+                 if id(child) in retained and id(parent) in retained],
+                d_eng.dialect,
+            )
         metadata.create_all(d_eng)
 
     def validate_migration(self):
