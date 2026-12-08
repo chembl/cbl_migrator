@@ -20,6 +20,7 @@ from sqlalchemy import (
 import concurrent.futures as cf
 import os
 from .conv import COLTYPE_CONV
+from .foreign_keys import ForeignKeyMismatch, reuse_foreign_key
 from .logs import logger
 
 
@@ -486,7 +487,10 @@ class DbMigrator:
             for cons in constraints_to_keep:
                 try:
                     with d_eng.begin() as conn:
-                        conn.execute(AddConstraint(cons))
+                        if not reuse_foreign_key(conn, cons):
+                            conn.execute(AddConstraint(cons))
+                except ForeignKeyMismatch:
+                    raise
                 except Exception as e:
                     logger.warning(e)
 
